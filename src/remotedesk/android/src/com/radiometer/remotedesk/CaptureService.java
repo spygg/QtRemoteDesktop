@@ -11,6 +11,10 @@ import android.content.Intent;
 import android.graphics.PixelFormat;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioPlaybackCaptureConfiguration;
+import android.media.AudioRecord;
 import android.media.Image;
 import android.media.ImageReader;
 import android.media.projection.MediaProjection;
@@ -42,6 +46,8 @@ public class CaptureService extends Service {
     private static final int NOTIFICATION_ID = 1;
 
     private static volatile boolean sRunning = false;
+    /** 供 C++ 侧调用静态 startAudioCapture()/stopAudioCapture()。 */
+    private static volatile CaptureService sInstance;
 
     public static boolean isRunning() {
         return sRunning;
@@ -58,6 +64,13 @@ public class CaptureService extends Service {
     private DisplayManager displayManager;
     private DisplayManager.DisplayListener displayListener;
     private int densityDpi;
+
+    // ---- 系统声音（AudioPlaybackCapture） ----
+    private static final int AUDIO_SAMPLE_RATE = 44100;
+    private static final int AUDIO_CHANNELS = 2;
+    private volatile boolean audioRunning;
+    private AudioRecord audioRecord;
+    private Thread audioThread;
 
     // 旋转防抖：onDisplayChanged 连续触发时只重建一次（见 startCapture 里的监听器）。
     private final Runnable displayChangeRunnable = new Runnable() {
@@ -79,10 +92,16 @@ public class CaptureService extends Service {
     // 由 Qt 侧（androidbridge.cpp）实现：把一帧 RGBA 数据交给 ScreenCapturer。
     private static native void nativeOnFrameBuffer(ByteBuffer buffer, int width, int height);
 
+    // 由 Qt 侧（audiocapturer_android.cpp）实现：把系统声音 PCM 交给 AudioCapturer。
+    private static native void nativeOnAudioBuffer(byte[] data, int length,
+                                                    int sampleRate, int channels);
+    private static native void nativeOnAudioError(String reason);
+
     @Override
     public void onCreate() {
         super.onCreate();
         sRunning = true;
+        sInstance = this;
         createNotificationChannel();
     }
 
@@ -285,6 +304,144 @@ public class CaptureService extends Service {
         }
     }
 
+    // ---- 系统声音采集（AudioPlaybackCapture，Android 10+） ----
+    // 由 Qt 侧通过 JNI 调用。返回值：
+    //   0 = 已启动（或本来就在运行）
+    //   1 = 缺少 RECORD_AUDIO 权限（已向 Activity 发起授权）
+    //   2 = MediaProjection 尚未就绪
+    //   3 = Android 版本过低（< 10）
+    //   4 = 其他初始化失败
+    public static int startAudioCapture() {
+        if (Build.VERSION.SDK_INT < 29) {
+            return 3;
+        }
+        CaptureService service = sInstance;
+        if (service == null || service.projection == null) {
+            return 2;
+        }
+        if (service.checkSelfPermission("android.permission.RECORD_AUDIO")
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            MainActivity.requestRecordAudioPermission();
+            return 1;
+        }
+
+        synchronized (CaptureService.class) {
+            if (service.audioRunning) {
+                return 0;
+            }
+            AudioRecord record = null;
+            try {
+                AudioPlaybackCaptureConfiguration config =
+                        new AudioPlaybackCaptureConfiguration.Builder(service.projection)
+                                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                                .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                                .build();
+
+                AudioFormat format = new AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(AUDIO_SAMPLE_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                        .build();
+
+                int minBuffer = AudioRecord.getMinBufferSize(AUDIO_SAMPLE_RATE,
+                        AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+                if (minBuffer < 0) {
+                    minBuffer = 16384;
+                }
+
+                record = new AudioRecord.Builder()
+                        .setAudioFormat(format)
+                        .setBufferSizeInBytes(Math.max(minBuffer * 2, 16384))
+                        .setAudioPlaybackCaptureConfig(config)
+                        .build();
+                if (record.getState() != AudioRecord.STATE_INITIALIZED) {
+                    record.release();
+                    return 4;
+                }
+
+                service.audioRecord = record;
+                service.audioRunning = true;
+                record.startRecording();
+
+                final AudioRecord activeRecord = record;
+                final byte[] buffer = new byte[Math.max(minBuffer, 4096)];
+                service.audioThread = new Thread(() -> {
+                    try {
+                        while (service.audioRunning) {
+                            int read = activeRecord.read(buffer, 0, buffer.length);
+                            if (read > 0) {
+                                nativeOnAudioBuffer(buffer, read,
+                                        AUDIO_SAMPLE_RATE, AUDIO_CHANNELS);
+                            } else if (read == 0) {
+                                // 非阻塞返回 0 时不要空转（正常是阻塞读）。
+                                try {
+                                    Thread.sleep(10);
+                                } catch (InterruptedException ignored) {
+                                    break;
+                                }
+                            } else {
+                                if (service.audioRunning) {
+                                    nativeOnAudioError("系统声音读取失败（AudioRecord=" + read + "）");
+                                }
+                                break;
+                            }
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "System audio capture failed", t);
+                        nativeOnAudioError(String.valueOf(t.getMessage()));
+                    }
+                }, "RemoteDeskAudio");
+                service.audioThread.start();
+                Log.i(TAG, "System audio capture started");
+                return 0;
+            } catch (Throwable t) {
+                Log.w(TAG, "startAudioCapture failed", t);
+                if (record != null) {
+                    try {
+                        record.release();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                service.audioRunning = false;
+                service.audioRecord = null;
+                return 4;
+            }
+        }
+    }
+
+    public static void stopAudioCapture() {
+        CaptureService service = sInstance;
+        if (service == null) {
+            return;
+        }
+        synchronized (CaptureService.class) {
+            service.audioRunning = false;
+            AudioRecord record = service.audioRecord;
+            service.audioRecord = null;
+            Thread thread = service.audioThread;
+            service.audioThread = null;
+            if (record != null) {
+                try {
+                    record.stop();
+                } catch (Throwable ignored) {
+                }
+                try {
+                    record.release();
+                } catch (Throwable ignored) {
+                }
+            }
+            if (thread != null) {
+                try {
+                    thread.join(500);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+        Log.i(TAG, "System audio capture stopped");
+    }
+
     private void createNotificationChannel() {
         if (Build.VERSION.SDK_INT < 26) {
             return;
@@ -323,6 +480,19 @@ public class CaptureService extends Service {
     @Override
     public void onDestroy() {
         Log.i(TAG, "Capture service destroyed");
+        // 通知 Qt 侧：采集链路已不可用（否则服务被系统停掉时，native 采集
+        // 线程仍会以为声音开着，白白空转）。
+        if (sInstance == this) {
+            try {
+                nativeOnAudioError("屏幕共享已停止，系统声音采集结束");
+            } catch (Throwable ignored) {
+            }
+        }
+        // 先停音频再释放 MediaProjection（AudioPlaybackCapture 依赖它）。
+        stopAudioCapture();
+        if (sInstance == this) {
+            sInstance = null;
+        }
         if (displayManager != null && displayListener != null) {
             displayManager.unregisterDisplayListener(displayListener);
             displayListener = null;

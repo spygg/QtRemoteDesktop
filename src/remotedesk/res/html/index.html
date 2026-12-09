@@ -986,9 +986,21 @@
              DXGI 冻帧，见系统菜单「关闭显示器」的说明），只有动手操作才恢复，
              所以必须是用户显式选择，不能在登录后默认就把画面弄黑。 -->
         <div class="dropdown-section">
-            <div class="dropdown-title">登录后关闭显示器（隐私屏）</div>
-            <div class="dropdown-note">默认关闭。开启后每次连接成功会自动熄灭被控端显示器：旁边的人看不到内容，被控端仍在运行、可继续操作。注意熄灭期间远端画面也会一起变黑，动一下鼠标或按键即恢复（面板点亮约需 1~3 秒）</div>
+            <div class="dropdown-title">隐私屏（关闭被控端显示器）</div>
+            <div class="dropdown-note">默认关闭。开启后每次连接成功会自动熄灭被控端显示器；若当前已连接则立即熄灭。旁边的人看不到内容，被控端仍在运行、可继续操作。注意熄灭期间远端画面也会一起变黑，动一下鼠标或按键即恢复（面板点亮约需 1~3 秒）</div>
             <div class="dropdown-options" data-key="privacyoff">
+                <button data-value="off">关闭</button>
+                <button data-value="on">开启</button>
+            </div>
+        </div>
+        <!-- 系统声音：默认关闭（浏览器自动播放策略要求用户手势，也避免没人听时
+             白占被控端 CPU/带宽）。各平台使用系统回环能力：Windows WASAPI、
+             Linux PulseAudio/PipeWire monitor、macOS ScreenCaptureKit、
+             Android AudioPlaybackCapture。 -->
+        <div class="dropdown-section">
+            <div class="dropdown-title">声音播放</div>
+            <div class="dropdown-note">默认关闭。开启后在本机浏览器播放被控端正在播放的系统声音；采集不受被控端音量/静音影响（Linux 会把采集用 monitor 音量单独拉满），所以被控端音量调到 0 或静音也能听到。Android 需先开始屏幕共享并允许录音权限，macOS 需 13 及以上，Linux 需安装 pulseaudio-utils。个别声卡驱动会在静音时把回环信号也静音，属于硬件限制</div>
+            <div class="dropdown-options" data-key="audio">
                 <button data-value="off">关闭</button>
                 <button data-value="on">开启</button>
             </div>
@@ -1256,6 +1268,10 @@
             // 和"输入唤醒"语义，不代表物理事实）。
             privacyOff: (localStorage.getItem('rd_privacy_off') === '1'),
             monitorOff: false,
+            // [AUDIO] 声音播放偏好：默认关闭。浏览器自动播放策略要求用户手势，
+            // 所以即使持久化为开启，也只在用户与页面交互后（或点击开关时）才真正建
+            // AudioContext 并通知服务端推流。
+            audioOn: (localStorage.getItem('rd_audio') === '1'),
             // 共享剪贴板状态。核心难点：**本机剪贴板往往非空但内容陈旧**（上一次 Ctrl+C
             // 的残留），远端刚复制的内容又常常因为非安全上下文而写不进本机剪贴板。
             // 因此除内容本身外还要记录“谁更新得晚”，粘贴时据此仲裁优先级。
@@ -2590,6 +2606,16 @@
                     send({ type: 'system_action', action: 'monitor_off' });
                 }
 
+                // [AUDIO] 重连后重新声明声音意图。持久化为开启时先在用户手势
+                // 允许的前提下恢复 AudioContext；不能恢复就等首次交互再推流。
+                if (state.audioOn) {
+                    if (audioPlayer.ctx && audioPlayer.ctx.state === 'running') {
+                        syncAudioStateToServer();
+                    } else {
+                        resumeAudioContext();
+                    }
+                }
+
                 // 连接后立即加载远端文件列表（同时获取服务端下发的桌面路径 desktopPath，
                 // 作为本机拖入文件的默认落点）。
                 refreshFileList();
@@ -2614,6 +2640,8 @@
                 stopWsHeartbeat();
                 state.connected = false;
                 webrtcClose();
+                // 断线后音频调度时间线作废：重连后从新的 currentTime 重新对齐。
+                audioPlayer.nextTime = 0;
                 // 断开后停止 MSE：必须按 using 判定——started=false 的实例（已建
                 // MediaSource/video 元素但还没等到关键帧）若不清理，重连后
                 // start() 会被 `if (this.using) return true` 短路，复用已死的
@@ -2700,6 +2728,15 @@
                 // slice 每帧深拷贝一整幅 JPEG 纯浪费
                 const jpegData = data.subarray(5, 5 + dataLength);
                 displayJpegFrame(jpegData);
+            } else if (frameType === 0x21) {
+                // 系统声音：[0x21][u32 采样率][u8 声道数][u32 长度][s16le PCM]
+                if (data.length < 10) return;
+                const sampleRate = view.getUint32(1, false);
+                const channels = data[5];
+                const pcmLen = view.getUint32(6, false);
+                if (sampleRate <= 0 || channels <= 0 || pcmLen === 0
+                        || 10 + pcmLen > data.length) return;
+                playAudioPcm(data, 10, pcmLen, sampleRate, channels);
             } else if (frameType === 0x12) {
                 // 分块下载数据: [0x12][4-path len][path UTF8][8-offset][4-chunk len][data]
                 if (data.length < 17) return;
@@ -3232,6 +3269,19 @@
                         showTransferStatus(text, 6000);
                     }
                     break;
+                case 'audio_status':
+                    // 服务端对声音开关的答复；采集失败（如非 Windows、驱动/设备
+                    // 不可用）时明确告知并把开关关掉，避免显示"已开启"却没声音。
+                    if (!msg.ok) {
+                        state.audioOn = false;
+                        try { localStorage.setItem('rd_audio', '0'); } catch (e) {}
+                        if (audioPlayer.ctx && audioPlayer.ctx.state === 'running') {
+                            try { audioPlayer.ctx.suspend(); } catch (e) {}
+                        }
+                        updateDropdownActive();
+                        showTransferStatus('声音播放不可用：' + (msg.reason || '未知原因'), 7000);
+                    }
+                    break;
                 case 'monitor_result': {
                     // [PRIVACY] 关屏/点亮的回执。只按结构化 reason 下结论：
                     // unsupported（Wayland/macOS/Android 没有可靠机制）、
@@ -3690,6 +3740,117 @@
             updateDropdownActive();
         }
 
+        // ---- 系统声音播放 ----
+        // 服务端把 WASAPI 回环采到的 PCM（s16le 交错）按 0x21 帧推来，这里用
+        // Web Audio API 排队播放。用 AudioBufferSourceNode 逐包调度，目标延迟约
+        // 80~150ms：网络抖动时靠 nextTime 吸收，落后太多则重新对齐（宁可断一下，
+        // 也不让声音越听越滞后）。
+        const audioPlayer = {
+            ctx: null,
+            nextTime: 0,
+            sampleRate: 0,
+            channels: 0,
+        };
+
+        function ensureAudioContext() {
+            if (audioPlayer.ctx) return audioPlayer.ctx;
+            const Ctor = window.AudioContext || window.webkitAudioContext;
+            if (!Ctor) {
+                showTransferStatus('当前浏览器不支持 Web Audio，无法播放声音', 5000);
+                return null;
+            }
+            try {
+                audioPlayer.ctx = new Ctor();
+                audioPlayer.nextTime = 0;
+            } catch (e) {
+                console.warn('AudioContext create failed:', e);
+                showTransferStatus('无法创建音频播放上下文：' + (e && e.message || e), 5000);
+                return null;
+            }
+            return audioPlayer.ctx;
+        }
+
+        // 只有 AudioContext 真正处于 running 时才通知服务端推流：否则浏览器会
+        // 挂起 context，数据白占带宽，而且用户听不到任何声音。
+        function syncAudioStateToServer() {
+            if (state.ws?.readyState !== WebSocket.OPEN) return;
+            const running = !!(state.audioOn && audioPlayer.ctx && audioPlayer.ctx.state === 'running');
+            send({ type: 'audio_control', enabled: running });
+        }
+
+        function resumeAudioContext() {
+            if (!state.audioOn) return;
+            const ctx = ensureAudioContext();
+            if (!ctx) return;
+            if (ctx.state === 'running') { syncAudioStateToServer(); return; }
+            const p = ctx.resume();
+            if (p && p.then) p.then(syncAudioStateToServer).catch(() => {});
+        }
+
+        function setAudioEnabled(on) {
+            state.audioOn = !!on;
+            try { localStorage.setItem('rd_audio', state.audioOn ? '1' : '0'); } catch (e) {}
+            if (state.audioOn) {
+                // 必须在用户手势内创建/恢复 AudioContext（浏览器自动播放策略）。
+                resumeAudioContext();
+            } else {
+                syncAudioStateToServer();
+                audioPlayer.nextTime = 0;
+                if (audioPlayer.ctx && audioPlayer.ctx.state === 'running') {
+                    try { audioPlayer.ctx.suspend(); } catch (e) {}
+                }
+            }
+            updateDropdownActive();
+            showTransferStatus(state.audioOn
+                ? '已开启声音：正在播放被控端系统声音'
+                : '已关闭声音播放', 2500);
+        }
+
+        function playAudioPcm(data, offset, length, sampleRate, channels) {
+            if (!state.audioOn) return;
+            const ctx = audioPlayer.ctx;
+            if (!ctx || ctx.state !== 'running') return;
+            const frames = Math.floor(length / (2 * channels));
+            if (frames <= 0) return;
+            audioPlayer.sampleRate = sampleRate;
+            audioPlayer.channels = channels;
+            let buffer;
+            try {
+                buffer = ctx.createBuffer(channels, frames, sampleRate);
+            } catch (e) {
+                return; // 采样率超出 Web Audio 支持范围等：丢弃本包
+            }
+            const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+            for (let c = 0; c < channels; c++) {
+                const target = buffer.getChannelData(c);
+                let p = offset + c * 2;
+                for (let i = 0; i < frames; i++, p += channels * 2) {
+                    target[i] = view.getInt16(p, true) / 32768;
+                }
+            }
+            const src = ctx.createBufferSource();
+            src.buffer = buffer;
+            src.connect(ctx.destination);
+            const now = ctx.currentTime;
+            // 起播留一点缓冲，避免第一个包立刻开始导致后继包不够用而爆音。
+            if (audioPlayer.nextTime < now + 0.03) audioPlayer.nextTime = now + 0.08;
+            // 落后超过 0.6s（切后台/网络卡顿）：丢掉积压重新对齐，保证实时性。
+            if (audioPlayer.nextTime > now + 0.6) audioPlayer.nextTime = now + 0.1;
+            src.start(audioPlayer.nextTime);
+            audioPlayer.nextTime += buffer.duration;
+        }
+
+        // 页面首次交互时恢复音频上下文：持久化的"开启"状态受自动播放策略限制，
+        // 无法在页面加载时直接出声，必须等一次用户手势。
+        function unlockAudioOnGesture() {
+            if (!state.audioOn) return;
+            if (audioPlayer.ctx && audioPlayer.ctx.state === 'running') return;
+            resumeAudioContext();
+        }
+        document.addEventListener('pointerdown', unlockAudioOnGesture, { passive: true });
+        document.addEventListener('keydown', unlockAudioOnGesture, { passive: true });
+
+
         // ---- 输入法切换：发 ime_cycle，服务端直接切 ibus engine ----
         function cycleIme() {
             if (!state.connected || !state.ws) return;
@@ -3810,18 +3971,37 @@
             }, 7000);
         }
         // 隐私屏偏好（登录后自动熄灭）：纯前端 localStorage，不写 server_config.json。
-        // 开启只影响下次连接；关闭时如果本连接已经把屏幕熄了，顺手恢复 ——
-        // 否则用户取消勾选后会被留在自己不再预期的黑屏里。
+        // 开启时如果本连接还没熄屏，立即执行一次（"开启即生效"，不是只等下次连接）；
+        // 关闭时如果本连接已经把屏幕熄了，顺手恢复 —— 否则用户取消勾选后会被留在
+        // 自己不再预期的黑屏里。
         function setPrivacyOff(on) {
+            const changed = (state.privacyOff !== !!on);
             state.privacyOff = !!on;
             localStorage.setItem('rd_privacy_off', state.privacyOff ? '1' : '0');
             updateDropdownActive();
-            if (!state.privacyOff && state.monitorOff && state.connected) {
+            if (state.privacyOff) {
+                if (state.connected && !state.viewOnly && !state.monitorOff && !monitorPending) {
+                    monitorPending = true;
+                    setMonitorButton();
+                    send({ type: 'system_action', action: 'monitor_off' });
+                    if (monitorSafetyTimer) clearTimeout(monitorSafetyTimer);
+                    monitorSafetyTimer = setTimeout(function () {
+                        monitorSafetyTimer = null;
+                        if (!monitorPending) return;
+                        monitorPending = false;
+                        setMonitorButton();
+                        showTransferStatus('未收到服务端回执，显示器状态未知', 6000);
+                    }, 7000);
+                }
+            } else if (state.monitorOff && state.connected) {
                 send({ type: 'system_action', action: 'monitor_on' });
             }
-            showTransferStatus(state.privacyOff
-                ? '已开启：下次连接成功后自动关闭被控端显示器'
-                : '已关闭：下次连接不再自动熄灭显示器', 5000);
+            if (changed) {
+                showTransferStatus(state.privacyOff
+                    ? (state.connected ? '已开启隐私屏：正在关闭被控端显示器'
+                                       : '已开启隐私屏：下次连接成功后自动关闭被控端显示器')
+                    : '已关闭：不再自动熄灭显示器', 5000);
+            }
         }
 
         function systemAction(action) {
@@ -4906,7 +5086,9 @@
                                     // [PRIVACY] 隐私屏偏好同样是纯前端状态（localStorage）
                                     : (key === 'privacyoff')
                                         ? (state.privacyOff ? 'on' : 'off')
-                                        : String(cfg[key]);
+                                        : (key === 'audio')
+                                            ? (state.audioOn ? 'on' : 'off')
+                                            : String(cfg[key]);
                 group.querySelectorAll('button').forEach(btn => {
                     btn.classList.toggle('active', btn.dataset.value === val);
                 });
@@ -4961,6 +5143,11 @@
             if (key === 'privacyoff') {
                 // [PRIVACY] 登录后自动熄灭显示器：纯前端偏好（见 setPrivacyOff）
                 setPrivacyOff(val === 'on');
+                return;
+            }
+            if (key === 'audio') {
+                // [AUDIO] 系统声音播放：纯前端偏好 + 每连接声明（见 setAudioEnabled）
+                setAudioEnabled(val === 'on');
                 return;
             }
             if (key === 'quality') {

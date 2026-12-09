@@ -17,6 +17,8 @@ target_include_directories(${RDP_SERVER} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(${RDP_SERVER} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../videoencoder)
 find_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Core Gui Widgets Network WebSockets)
 target_link_libraries(${RDP_SERVER} PUBLIC Qt${QT_VERSION_MAJOR}::Core Qt${QT_VERSION_MAJOR}::Gui Qt${QT_VERSION_MAJOR}::Widgets Qt${QT_VERSION_MAJOR}::Network Qt${QT_VERSION_MAJOR}::WebSockets)
+# 系统声音采集（WASAPI 回环）：前端开启声音时由 RDPServer 驱动
+target_link_libraries(${RDP_SERVER} PUBLIC AudioCapturer)
 if(UNIX AND NOT APPLE AND NOT ANDROID)
     # 防睡眠 inhibit（login1）与 PrepareForSleep 监听走 D-Bus
     find_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS DBus)

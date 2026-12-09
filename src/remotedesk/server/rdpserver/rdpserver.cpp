@@ -5,6 +5,7 @@
 #include "filetransferservice.h"
 #include "inputmanager.h"
 #include "screencapturer.h"
+#include "audiocapturer.h"
 #if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
 #include "session_agent_client.h"
 #endif
@@ -1012,6 +1013,38 @@ bool RDPServer::initialize(const QString& configPath, bool useSslOverride, bool 
         this, &RDPServer::onClientDisconnected);
     connect(wsServer_.get(), &WebSocketServer::inputReceived,
         this, &RDPServer::onInputReceived);
+
+    // ---- 系统声音 ----
+    // 采集对象常驻，但只有前端点开「声音」时才启动（见 setClientAudioEnabled）。
+    // pcmReady 从采集线程发出，主线程按队列接收，不会阻塞截图/编码。
+    audioCapturer_ = std::make_unique<AudioCapturer>(this);
+    connect(audioCapturer_.get(), &AudioCapturer::pcmReady, this,
+        [this](const QByteArray& pcm, int sampleRate, int channels) {
+            broadcastAudioFrame(pcm, sampleRate, channels);
+        });
+    connect(audioCapturer_.get(), &AudioCapturer::started, this,
+        [this](int sampleRate, int channels) {
+            for (const QString& id : audioClients_) {
+                wsServer_->sendJson(id, QJsonObject {
+                    { "type", "audio_status" }, { "ok", true },
+                    { "enabled", true },
+                    { "sampleRate", sampleRate }, { "channels", channels } });
+            }
+        });
+    connect(audioCapturer_.get(), &AudioCapturer::failed, this,
+        [this](const QString& reason) {
+            qWarning() << "Audio capture failed:" << reason;
+            for (const QString& id : audioClients_) {
+                wsServer_->sendJson(id, QJsonObject {
+                    { "type", "audio_status" }, { "ok", false },
+                    { "enabled", false }, { "reason", reason } });
+            }
+            // 采集已经停了：清空听众，否则后面任意一次 updateAudioCapture
+            // 都会把"想听"当成仍然成立，反复重试一个必然失败的后端。
+            // 前端收到失败消息后也已经把开关关回。
+            audioClients_.clear();
+            remoteAudioActive_ = false;
+        });
     // [C] secure-input 的上行解锁进度：verified / typed / blocked / uncertain。
     // 服务端据此决定"这一轮还要不要补发"，以及"要不要告诉客户端被拒绝"。
     // 排序/去重全部在这里做：secure-input 不知道服务端的屏幕状态，也没有序列号以外
@@ -1409,12 +1442,32 @@ bool RDPServer::initialize(const QString& configPath, bool useSslOverride, bool 
                     return;
                 onEncodedFrame(data, isKeyframe, timestamp);
             });
+        // 服务模式音频：helper 在用户会话里做 WASAPI 回环采集，PCM 经 /capture
+        // 上报，服务进程只负责转发给浏览器（Session 0 采不到用户会话的声音）。
+        connect(wsServer_.get(), &WebSocketServer::captureAudioFrameReceived,
+            this, [this](const QByteArray& pcm, int sampleRate, int channels) {
+                broadcastAudioFrame(pcm, sampleRate, channels);
+            });
         connect(wsServer_.get(), &WebSocketServer::captureMessageReceived,
             this, [this](const QJsonObject& msg) {
                 const QString t = msg["type"].toString();
                 // 低频控制消息记 qDebug；cursor_pos 高频事件不打日志
                 if (t != "cursor_pos")
                     qDebug() << "Service: capture msg =" << t;
+                if (t == "audio_status") {
+                    // helper 的声音采集失败/启动回执：转给所有正在收听的浏览器，
+                    // 前端据此把"已开启"改回关闭并显示原因（非 Windows 平台、
+                    // 设备被占用/禁用等）。
+                    for (const QString& id : audioClients_)
+                        wsServer_->sendJson(id, msg);
+                    if (!msg.value("ok").toBool()) {
+                        // helper 采集失败：前端已把开关关回，服务端同步清空听众，
+                        // 避免之后把"想听"当成仍成立而反复下发 start。
+                        audioClients_.clear();
+                        remoteAudioActive_ = false;
+                    }
+                    return;
+                }
                 if (t == "screen_info") {
                     lastScreenInfo_ = msg;
                     // 几何变了（用户切分辨率）：旧几何上算出的降级上限不再成立，松开它。
@@ -1654,6 +1707,9 @@ bool RDPServer::initialize(const QString& configPath, bool useSslOverride, bool 
                 msg["type"] = "capture_control";
                 msg["action"] = hasClients ? "resume" : "pause";
                 wsServer_->sendToCaptureSource(msg);
+                // helper 重连后重新声明音频意图：断线期间可能已有浏览器开启声音。
+                remoteAudioActive_ = false;
+                updateAudioCapture();
                 // helper 重连：若服务端仍处于视频模式，需重新下发视频参数并进入编码，
                 // 否则 helper 会回 JPEG 而服务端仍在等 H.264 → 画面冻结。
                 if (currentMode_ == ServerMode::Video && captureVideoCapable_)
@@ -1668,6 +1724,9 @@ bool RDPServer::initialize(const QString& configPath, bool useSslOverride, bool 
                 updateClipboardSuspend();
                 captureVideoCapable_ = false;
                 captureHwEncode_ = false;
+                // helper 断开后音频采集也随之停止；重连时 captureSourceConnected
+                // 会按当前浏览器意图重新下发 audio_control。
+                remoteAudioActive_ = false;
                 // helper 掉线：把各客户端当前按下的键移入待补发队列（重连后 keyup），
                 // 否则客户端若在此期间崩溃/断线，回放会被丢弃 → 键卡死。
                 movePressedKeysToPending();
@@ -5514,10 +5573,69 @@ void RDPServer::setClientChineseInput(const QString& clientId, bool enabled)
     });
 }
 
+// ---- 系统声音：前端按连接请求，服务端合并成一路流 ----
+void RDPServer::setClientAudioEnabled(const QString& clientId, bool enabled)
+{
+    if (enabled)
+        audioClients_.insert(clientId);
+    else
+        audioClients_.remove(clientId);
+    updateAudioCapture();
+    wsServer_->sendJson(clientId, QJsonObject {
+        { "type", "audio_status" }, { "ok", true }, { "enabled", enabled } });
+}
+
+void RDPServer::updateAudioCapture()
+{
+    const bool want = !audioClients_.isEmpty();
+
+#ifdef Q_OS_WIN
+    if (serviceMode_) {
+        // Windows 服务进程跑在 Session 0，WASAPI 回环采不到用户会话的声音；
+        // 交给用户会话里的 helper 采集，服务端只转发意图。
+        // Linux 的 systemd 服务虽然也是 root，但 AudioCapturer 内部会用
+        // runuser 切到桌面用户采集（见 audiocapturer_linux.cpp），不需要 helper。
+        if (!wsServer_->isCaptureSourceConnected())
+            return; // helper 连上时 captureSourceConnected 会再调用一次
+        if (want == remoteAudioActive_)
+            return;
+        remoteAudioActive_ = want;
+        wsServer_->sendToCaptureSource(QJsonObject {
+            { "type", "audio_control" },
+            { "action", want ? "start" : "stop" } });
+        return;
+    }
+#endif
+
+    if (!audioCapturer_)
+        return;
+    if (want && !audioCapturer_->isRunning())
+        audioCapturer_->start();
+    else if (!want && audioCapturer_->isRunning())
+        audioCapturer_->stop();
+}
+
+void RDPServer::broadcastAudioFrame(const QByteArray& pcm, int sampleRate, int channels)
+{
+    if (audioClients_.isEmpty() || pcm.isEmpty() || sampleRate <= 0 || channels <= 0)
+        return;
+
+    // 服务端 → 浏览器音频帧：[0x21][u32 采样率][u8 声道数][u32 长度][s16 小端 PCM]
+    QByteArray packet;
+    packet.reserve(pcm.size() + 10);
+    QDataStream stream(&packet, QIODevice::WriteOnly);
+    stream.setByteOrder(QDataStream::BigEndian);
+    stream << quint8(0x21) << quint32(sampleRate) << quint8(channels)
+           << quint32(pcm.size());
+    packet.append(pcm);
+
+    for (const QString& id : audioClients_)
+        wsServer_->sendAudioToClient(id, packet);
+}
+
 void RDPServer::onClientDisconnected(const QString& clientId)
 {
     qInfo() << "Client disconnected:" << clientId;
-
     // 剪贴板读取是异步的：等待期间断线的客户端必须从待推送列表移除，
     // 否则 contentReady 回来后会向已不存在的 clientId 发送（静默失败），
     // 且列表随每次连接/断线累积。
@@ -5541,6 +5659,9 @@ void RDPServer::onClientDisconnected(const QString& clientId)
     viewOnlyClients_.remove(clientId);
     // 中文输入开关同样按连接记录，断线即清理（默认即"关闭"）。
     chineseInputClients_.remove(clientId);
+    // 声音开关同样按连接记录：最后一个听众断开后停止采集（省 CPU/带宽）。
+    if (audioClients_.remove(clientId))
+        updateAudioCapture();
     // 队列/映射清理：最后一个开了中文输入的连接断开后，把还没注入的字符作废，
     // 并还原借用的键码映射 —— 否则断开后本机物理键盘按下那颗键会继续出中文。
     // 还有别的中文输入连接在用同一个队列时不能清（那会把别人的输入一起丢掉）。
@@ -5596,6 +5717,11 @@ void RDPServer::onInputReceived(const QString& clientId, const QJsonObject& inpu
     // 否则只读连接改不了这个开关、重连后状态对不上。
     if (type == QLatin1String("set_chinese_input")) {
         setClientChineseInput(clientId, input["enabled"].toBool());
+        return;
+    }
+    // 系统声音开关：属于显示设置（不操作被控端），观看模式也允许开启收听。
+    if (type == QLatin1String("audio_control")) {
+        setClientAudioEnabled(clientId, input["enabled"].toBool());
         return;
     }
     // 权威兜底：观看模式下丢弃一切"能操作被控端"的消息（前端 send() 出口已拦一层，

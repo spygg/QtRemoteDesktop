@@ -33,6 +33,7 @@ public class MainActivity extends QtActivity {
     private static final String TAG = "RemoteDesk";
     private static final int REQUEST_MEDIA_PROJECTION = 1001;
     private static final int REQUEST_NOTIFICATIONS = 1002;
+    private static final int REQUEST_RECORD_AUDIO = 1003;
     /** 横竖屏选择持久化（进程重启后仍生效）。 */
     private static final String PREFS_NAME = "remotedesk_ui";
     private static final String PREF_LANDSCAPE = "orientation_landscape";
@@ -162,6 +163,30 @@ public class MainActivity extends QtActivity {
             }
         });
         return true;
+    }
+
+    /**
+     * Android 的系统声音采集（AudioPlaybackCapture）需要 RECORD_AUDIO 权限。
+     * Qt 侧开启声音时若尚未授权，CaptureService 会调用这里发起运行时授权；
+     * 用户允许后重新开启声音即可。
+     */
+    public static void requestRecordAudioPermission() {
+        MainActivity activity = sInstance;
+        if (activity == null) {
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            try {
+                if (activity.checkSelfPermission("android.permission.RECORD_AUDIO")
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    activity.requestPermissions(
+                            new String[]{"android.permission.RECORD_AUDIO"},
+                            REQUEST_RECORD_AUDIO);
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "request RECORD_AUDIO failed", e);
+            }
+        });
     }
 
     /** 供 C++ 侧（无障碍未开启时）跳转到系统无障碍设置页。 */

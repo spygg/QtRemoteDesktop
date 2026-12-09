@@ -47,6 +47,7 @@ class WebRtcSession;
 #endif
 
 class InputManager;
+class AudioCapturer;
 
 // 时长/冷却判据统一用单调时钟（steady_clock）：编码器重建的冷却、IDR 请求超时、
 // PLI 复用间隔、解锁会话的有效期都是"经过多久"的语义。墙钟会被 NTP 校时或用户改
@@ -339,6 +340,18 @@ private:
     std::unique_ptr<InputManager> inputManager_;
     std::unique_ptr<JpegCompressor> jpegCompressor_;
     std::unique_ptr<ClipboardService> clipboardService_;
+
+    // ---- 系统声音（网页播放） ----
+    // 前端显式开启「声音」后才会采集与推流：浏览器自动播放策略要求用户手势，
+    // 也避免没人听时白白占用被控端 CPU 与带宽。
+    // audioClients_ 记录请求了音频的连接；音频只发给它们（多端同时听共用一路流）。
+    // 服务模式下采集在用户会话的 helper 里（Session 0 采不到），这里只转发。
+    std::unique_ptr<AudioCapturer> audioCapturer_;
+    QSet<QString> audioClients_;
+    bool remoteAudioActive_ = false; // 是否已通知 helper 开始采集（避免重复下发）
+    void setClientAudioEnabled(const QString& clientId, bool enabled);
+    void updateAudioCapture();
+    void broadcastAudioFrame(const QByteArray& pcm, int sampleRate, int channels);
 
     // 远端屏幕文件拖拽侦测（XDND）：拖远端文件到屏幕边缘 → 浏览器下载。
     // 专用线程轮询 XdndSelection 所有权（见 server/xdndmonitor/xdndmonitor.h）。

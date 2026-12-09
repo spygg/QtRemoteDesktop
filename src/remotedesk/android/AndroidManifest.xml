@@ -23,6 +23,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 系统声音采集（AudioPlaybackCapture，Android 10+）：API 要求 RECORD_AUDIO，
+         实际采集的是 MediaProjection 授权下的播放音频，不是麦克风。 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <supports-screens
         android:anyDensity="true"
         android:largeScreens="true"

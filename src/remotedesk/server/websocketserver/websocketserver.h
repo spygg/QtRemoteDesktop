@@ -74,6 +74,11 @@ public:
     // 发送二进制数据给指定客户端
     void sendBinaryToClient(const QString& clientId, const QByteArray& data);
 
+    // 发送音频帧给指定客户端：与 sendBinaryToClient 的区别是允许在背压过高时
+    // 丢弃（音频是实时流，丢一小段只会出现瞬间静音，积压反而让声音越来越滞后），
+    // 且不计入文件下载的积压统计。
+    void sendAudioToClient(const QString& clientId, const QByteArray& data);
+
     // 发送 JSON 给 capture helper 进程
     void sendToCaptureSource(const QJsonObject& data);
     bool isCaptureSourceConnected() const {
@@ -97,6 +102,9 @@ signals:
     // 采集源（helper）上报的 H.264 编码帧：[1字节类型(0x01=IDR/0x02=P)][u32 长度][i64 时间戳][数据]
     // 与服务端 → 浏览器的 13 字节头完全一致，服务端可直接复用 onEncodedFrame 分发。
     void captureVideoFrameReceived(const QByteArray& data, bool isKeyframe, qint64 timestamp);
+    // 采集源（helper）上报的系统声音 PCM：
+    // [0x04][u32 采样率][u8 声道数][u32 长度][s16 小端交错 PCM]
+    void captureAudioFrameReceived(const QByteArray& pcm, int sampleRate, int channels);
     void captureMessageReceived(const QJsonObject& msg);
     // /secure-input 通道的上行消息（原本是单向通道，唯一的例外）：目前只有
     // unlock_blocked —— secure-input 的注入前目标校验没通过，把原因上报回来。
@@ -128,6 +136,9 @@ private:
     // 用 sendXxxMessage 的返回值累加、bytesWritten 递减来估算）。用于慢客户端背压：
     // 超过阈值即丢弃其媒体帧，避免发送队列无限增长吃光内存。
     QMap<QString, qint64> pendingBytes_;
+    // 每个客户端"音频帧"的未写出字节（近似）。单独记账是为了不让大视频帧的
+    // 积压把音频一起判死：音频只有 ~190KB/s，但关键帧一次就有几百 KB。
+    QMap<QString, qint64> audioBacklogByClient_;
     // [C5-①] 下载分块未写出字节数（跨线程原子量：工作线程读，主线程增减）
     std::atomic<qint64> downloadBacklog_{0};
     // 分客户端下载未写出份额（仅主线程读写）：断线时只扣当事人，见 releaseDownloadBacklog

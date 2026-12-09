@@ -253,7 +253,18 @@ void WebSocketServer::handleNewSocket(QWebSocket* socket)
             quint8 frameType;
             quint32 dataLen;
             stream >> frameType >> dataLen;
-            if (frameType == 0x03) {
+            if (frameType == 0x04) {
+                // 音频：[0x04][u32 采样率][u8 声道数][u32 长度][s16 PCM]
+                if (msg.size() < 10) return;
+                quint8 channels = 0;
+                quint32 pcmLen = 0;
+                stream >> channels >> pcmLen;
+                if (pcmLen == 0 || channels == 0 || quint32(msg.size() - 10) < pcmLen)
+                    return;
+                emit captureAudioFrameReceived(
+                    msg.mid(10, int(pcmLen)),
+                    int(dataLen), int(channels));
+            } else if (frameType == 0x03) {
                 // JPEG：[0x03][u32 len][jpeg]
                 // 校验声明长度：旧实现完全忽略 dataLen 直接 mid(5)，畸形/错误
                 // 长度会把后续内容一起当 JPEG 广播。
@@ -422,6 +433,11 @@ void WebSocketServer::handleNewSocket(QWebSocket* socket)
             return;
         const qint64 v = pendingBytes_.value(id) - n;
         pendingBytes_[id] = v > 0 ? v : 0;
+        // 音频积压同样按写出的字节扣减（近似：优先视为音频先写出）。
+        auto ai = audioBacklogByClient_.find(id);
+        if (ai != audioBacklogByClient_.end() && ai.value() > 0) {
+            ai.value() = qMax<qint64>(0, ai.value() - n);
+        }
         // [C5-①] 扣减该客户端自己的下载未写出份额，再据此扣减全局总量
         // （近似：字节总量对账，限流用途足够）。只扣自己的份额，避免
         // 把别人的积压也算进来提前解除限流。
@@ -498,6 +514,7 @@ void WebSocketServer::onSocketDisconnected()
     }
     videoStarted_.remove(clientId);
     pendingBytes_.remove(clientId);
+    audioBacklogByClient_.remove(clientId);
     lastActivityMs_.remove(clientId);
     // [C5-①] 只释放该客户端自己的下载积压份额。旧实现无条件全局清零，
     // 会在多客户端并发下载时把别人的节流一并解除（大目录传输重新撑爆内存）。
@@ -631,6 +648,7 @@ void WebSocketServer::dropClient(const QString& clientId)
     clientTokens_.remove(clientId);
     videoStarted_.remove(clientId);
     pendingBytes_.remove(clientId);
+    audioBacklogByClient_.remove(clientId);
     lastActivityMs_.remove(clientId);
     releaseDownloadBacklog(clientId);
     socket->close(QWebSocketProtocol::CloseCodeNormal, "Authentication failed");
@@ -816,4 +834,19 @@ void WebSocketServer::sendBinaryToClient(const QString& clientId, const QByteArr
         pendingBytes_[clientId] += queued;
         addDownloadBacklog(clientId, queued);
     }
+}
+
+void WebSocketServer::sendAudioToClient(const QString& clientId, const QByteArray& data)
+{
+    QWebSocket* socket = clients_.value(clientId);
+    if (!socket || socket->state() != QAbstractSocket::ConnectedState)
+        return;
+    // 音频是实时流：只按音频自身的积压丢弃，避免"越听越滞后"。不能用
+    // pendingBytes_（含视频）：一个关键帧就能让阈值长期为真，把声音全饿死。
+    static const qint64 kMaxAudioBacklogBytes = 192 * 1024; // ≈1 秒
+    if (audioBacklogByClient_.value(clientId) > kMaxAudioBacklogBytes)
+        return;
+    const qint64 queued = qMax<qint64>(0, socket->sendBinaryMessage(data));
+    pendingBytes_[clientId] += queued;
+    audioBacklogByClient_[clientId] += queued;
 }

@@ -3,6 +3,7 @@
 #include "inputmanager.h"
 #include "rdpserver.h"
 #include "screencapturer.h"
+#include "audiocapturer.h"
 #include "systeminfo.h"
 // CodecType / HwEncodeMode 定义在独立小头里（不依赖 FFmpeg）；无 FFmpeg 的
 // JPEG 回退构建也必须能编译 helper（否则 BUILD 在缺少 libavcodec 时直接失败，
@@ -266,6 +267,44 @@ int HelperProcess::run(int argc, char* argv[])
     // jpegCompressed，且曾作为主线程栈对象与 capturer 栈相邻。为使其脱离（ASLR 关闭时）
     // 固定的主线程栈地址、避免被捕获路径的越界写命中，改为堆分配。
     std::unique_ptr<JpegCompressor> compressor(new JpegCompressor(nullptr));
+
+    // 系统声音：WASAPI 回环采集。服务模式下服务进程在 Session 0 采不到用户
+    // 会话的声音，必须在 helper 里采，再把 PCM 通过 /capture 上报给服务进程。
+    // 声明在 ws 之后 ⇒ 析构先于 ws，pcmReady 不会投递到已析构的 socket。
+    AudioCapturer audioCapturer;
+    QObject::connect(&audioCapturer, &AudioCapturer::pcmReady, &app,
+        [&](const QByteArray& pcm, int sampleRate, int channels) {
+            if (ws.state() != QAbstractSocket::ConnectedState || pcm.isEmpty())
+                return;
+            QByteArray packet;
+            packet.reserve(pcm.size() + 10);
+            QDataStream stream(&packet, QIODevice::WriteOnly);
+            stream.setByteOrder(QDataStream::BigEndian);
+            stream << quint8(0x04) << quint32(sampleRate) << quint8(channels)
+                   << quint32(pcm.size());
+            packet.append(pcm);
+            ws.sendBinaryMessage(packet);
+        });
+    // 采集启动/失败回执：服务进程转给浏览器，前端才能如实显示"为什么没声音"。
+    QObject::connect(&audioCapturer, &AudioCapturer::started, &app,
+        [&](int sampleRate, int channels) {
+            QJsonObject m;
+            m["type"] = "audio_status";
+            m["ok"] = true;
+            m["enabled"] = true;
+            m["sampleRate"] = sampleRate;
+            m["channels"] = channels;
+            ws.sendTextMessage(QString::fromUtf8(QJsonDocument(m).toJson(QJsonDocument::Compact)));
+        });
+    QObject::connect(&audioCapturer, &AudioCapturer::failed, &app,
+        [&](const QString& reason) {
+            QJsonObject m;
+            m["type"] = "audio_status";
+            m["ok"] = false;
+            m["enabled"] = false;
+            m["reason"] = reason;
+            ws.sendTextMessage(QString::fromUtf8(QJsonDocument(m).toJson(QJsonDocument::Compact)));
+        });
 
     // [B-6] 客户端配置的帧率缓存（config 消息更新），供切分辨率/视频编码重启使用
     int captureFps = 30;
@@ -832,6 +871,8 @@ int HelperProcess::run(int argc, char* argv[])
         if (quitting) return;
         qWarning() << "Helper WS disconnected (helper may have crashed), retrying in 3s...";
         SetThreadExecutionState(ES_CONTINUOUS);
+        // 服务端不在线时继续采集只会白耗 CPU；重连后由服务端重新下发 start。
+        audioCapturer.stop();
         // 必须绑定 context（&app）：无 context 的 singleShot 定时器不随对象析构取消，
         // helper 在 3s 内退出时，lambda 会解引用已销毁的 ws/quitting（use-after-scope），
         // 而 `if (quitting) return` 里的 quitting 本身也是悬垂引用，保护形同虚设。
@@ -1017,6 +1058,22 @@ int HelperProcess::run(int argc, char* argv[])
                 return;
             QJsonObject obj = doc.object();
             QString type = obj["type"].toString();
+
+            if (type == "audio_control") {
+                const QString action = obj["action"].toString();
+                if (action == "start") {
+                    if (!audioCapturer.isRunning()) {
+                        qInfo() << "Helper: audio capture start requested";
+                        audioCapturer.start();
+                    }
+                } else if (action == "stop") {
+                    if (audioCapturer.isRunning()) {
+                        qInfo() << "Helper: audio capture stop requested";
+                        audioCapturer.stop();
+                    }
+                }
+                return;
+            }
 
             if (type == "capture_control") {
                 QString action = obj["action"].toString();
@@ -2013,6 +2070,7 @@ int HelperProcess::run(int argc, char* argv[])
         // → 再停编码线程（compressor 与视频编码器）→ 最后关闭 ws（此时已无任何 emit）。
         capturer.stop();
         QCoreApplication::processEvents();
+        audioCapturer.stop();
         compressor->shutdown();
 #ifdef USE_FFMPEG
         // 视频编码器必须排在 ws.close() 之前：编码线程通过 QueuedConnection 向 ws
