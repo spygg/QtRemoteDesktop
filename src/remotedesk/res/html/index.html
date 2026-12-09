@@ -993,13 +993,13 @@
                 <button data-value="on">开启</button>
             </div>
         </div>
-        <!-- 系统声音：默认关闭（浏览器自动播放策略要求用户手势，也避免没人听时
-             白占被控端 CPU/带宽）。各平台使用系统回环能力：Windows WASAPI、
-             Linux PulseAudio/PipeWire monitor、macOS ScreenCaptureKit、
-             Android AudioPlaybackCapture。 -->
+        <!-- 音频启用：默认关闭。关闭时不采集、不发送音频；开启后在本机浏览器
+             播放被控端系统声音。浏览器自动播放策略要求用户手势。各平台使用系统
+             回环能力：Windows WASAPI、Linux PulseAudio/PipeWire monitor、
+             macOS ScreenCaptureKit、Android AudioPlaybackCapture。 -->
         <div class="dropdown-section">
-            <div class="dropdown-title">声音播放</div>
-            <div class="dropdown-note">默认关闭。开启后在本机浏览器播放被控端正在播放的系统声音；采集不受被控端音量/静音影响（Linux 会把采集用 monitor 音量单独拉满），所以被控端音量调到 0 或静音也能听到。Android 需先开始屏幕共享并允许录音权限，macOS 需 13 及以上，Linux 需安装 pulseaudio-utils。个别声卡驱动会在静音时把回环信号也静音，属于硬件限制</div>
+            <div class="dropdown-title">音频启用</div>
+            <div class="dropdown-note">默认关闭；关闭时不传输音频。开启后在本机浏览器播放被控端正在播放的系统声音；采集不受被控端音量/静音影响（Linux 会把 monitor 音量单独拉满；sink 音量为 0/静音时临时设为最小的、实际听不到的非零音量并取消静音，结束后恢复原状），所以被控端音量调到 0 或静音也能听到。Android 需先开始屏幕共享并允许录音权限，macOS 需 13 及以上，Linux 需安装 pulseaudio-utils。个别硬件回环/驱动限制仍可能影响采集</div>
             <div class="dropdown-options" data-key="audio">
                 <button data-value="off">关闭</button>
                 <button data-value="on">开启</button>
@@ -1268,10 +1268,9 @@
             // 和"输入唤醒"语义，不代表物理事实）。
             privacyOff: (localStorage.getItem('rd_privacy_off') === '1'),
             monitorOff: false,
-            // [AUDIO] 声音播放偏好：默认关闭。浏览器自动播放策略要求用户手势，
-            // 所以即使持久化为开启，也只在用户与页面交互后（或点击开关时）才真正建
-            // AudioContext 并通知服务端推流。
-            audioOn: (localStorage.getItem('rd_audio') === '1'),
+            // [AUDIO] 音频启用开关：每次进入页面默认关闭。仅用户显式开启时
+            // 才建 AudioContext、通知服务端开始采集/传输；关闭时服务端不发送音频。
+            audioOn: false,
             // 共享剪贴板状态。核心难点：**本机剪贴板往往非空但内容陈旧**（上一次 Ctrl+C
             // 的残留），远端刚复制的内容又常常因为非安全上下文而写不进本机剪贴板。
             // 因此除内容本身外还要记录“谁更新得晚”，粘贴时据此仲裁优先级。
@@ -2606,14 +2605,18 @@
                     send({ type: 'system_action', action: 'monitor_off' });
                 }
 
-                // [AUDIO] 重连后重新声明声音意图。持久化为开启时先在用户手势
-                // 允许的前提下恢复 AudioContext；不能恢复就等首次交互再推流。
+                // [AUDIO] 每连接重新声明音频意图。默认关闭时明确发送
+                // audio_control=false，确保服务端不采集/不发送音频；
+                // 显式开启时先在用户手势允许的前提下恢复 AudioContext，
+                // 不能恢复就等首次交互再推流。
                 if (state.audioOn) {
                     if (audioPlayer.ctx && audioPlayer.ctx.state === 'running') {
                         syncAudioStateToServer();
                     } else {
                         resumeAudioContext();
                     }
+                } else {
+                    syncAudioStateToServer(); // audioOn=false → audio_control=false
                 }
 
                 // 连接后立即加载远端文件列表（同时获取服务端下发的桌面路径 desktopPath，

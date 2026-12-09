@@ -8,6 +8,7 @@
 #include <QFileInfo>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QRegularExpression>
 #include <QStandardPaths>
 #include <QStringList>
 
@@ -17,9 +18,15 @@
 
 // Linux 系统声音采集：读取 PulseAudio / PipeWire(pulse 兼容层) 的
 // monitor source。monitor 是"默认播放设备正在输出的内容"的回环，与麦克风
-// 无关。monitor 默认跟随 sink 的音量/静音，因此启动采集时（以及运行期间
-// 每 5 秒）会用 pactl 把 monitor 单独取消静音并恢复到 100%，保证桌面音量
-// 拉到 0 或被静音时仍能采到声音——只影响采集这一路，不改变扬声器音量。
+// 无关。
+//
+// PulseAudio 的 monitor 取的是 sink 混音后的信号（早于输出音量缩放），
+// 所以桌面音量调低不影响采集；但 PulseAudio 在 sink 被静音或音量为 0 时
+// 会直接把 monitor 也静音，此时只调整 monitor source 自己的音量没有用。
+// 因此采集期间若发现默认 sink 静音/音量为 0，会临时把它改为 1% 并取消静音
+// （最小非零音量，本地实际听不到），停止采集时恢复原值；
+// 采集期间每 5 秒复查一次，用户在采集过程中再次静音/归零也会被重新拉起。
+// 原本静音/归零的输出不会被恢复到大音量，只做最小可用调整，停止后还原。
 //
 // 用 parec 子进程而不是链接 libpulse：
 //   1) 不用为了编译增加 libpulse-dev 依赖（CI 只装了 libasound2-dev）；
@@ -85,70 +92,296 @@ bool findDesktopSession(DesktopSession& out)
     return !out.user.isEmpty();
 }
 
-// 查询默认播放设备名，monitor source 就是 "<sink>.monitor"。
+// 统一执行 pactl（可带 runuser 前缀），返回 stdout；ok 为进程是否成功退出。
+QString pactlExec(const QString& program,
+                  const QStringList& prefix,
+                  const QProcessEnvironment& env,
+                  const QString& pactl,
+                  const QStringList& args,
+                  bool* ok = nullptr)
+{
+    QStringList full;
+    QString actualProgram;
+    if (prefix.isEmpty()) {
+        // 无 runuser 前缀：直接运行 pactl。
+        actualProgram = pactl;
+        full = args;
+    } else {
+        // 有 runuser 前缀：runuser [前缀...] pactl [pactl 参数...]
+        actualProgram = program;
+        full = prefix;
+        full << pactl << args;
+    }
+    QProcess p;
+    p.setProcessEnvironment(env);
+    p.start(actualProgram, full);
+    if (!p.waitForStarted(800) || !p.waitForFinished(800)) {
+        p.kill();
+        p.waitForFinished(200);
+        if (ok)
+            *ok = false;
+        return QString();
+    }
+    if (ok)
+        *ok = (p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0);
+    return QString::fromLocal8Bit(p.readAllStandardOutput());
+}
+
+// 查询默认播放设备名；monitor source 就是 "<sink>.monitor"。
 // 查询失败时返回空，调用方退回 @DEFAULT_MONITOR@（PulseAudio 13+ 支持）。
-QString queryDefaultMonitor(const QString& programPrefix,
-                            const QStringList& prefixArgs,
-                            const QProcessEnvironment& env)
+QString queryDefaultSink(const QString& programPrefix,
+                         const QStringList& prefixArgs,
+                         const QProcessEnvironment& env)
 {
     const QString pactl = QStandardPaths::findExecutable(QStringLiteral("pactl"));
     if (pactl.isEmpty())
         return QString();
 
-    QString program = pactl;
-    QStringList args { QStringLiteral("get-default-sink") };
-    if (!programPrefix.isEmpty()) {
-        program = programPrefix;
-        args = prefixArgs;
-        args << pactl << QStringLiteral("get-default-sink");
-    }
-
-    QProcess p;
-    p.setProcessEnvironment(env);
-    p.start(program, args);
-    if (!p.waitForStarted(2000) || !p.waitForFinished(2000)) {
-        p.kill();
-        p.waitForFinished(200);
+    bool ok = false;
+    const QString out = pactlExec(programPrefix, prefixArgs, env, pactl,
+                                  { QStringLiteral("get-default-sink") }, &ok);
+    if (!ok)
         return QString();
-    }
-    const QString sink = QString::fromLocal8Bit(p.readAllStandardOutput()).trimmed();
-    if (sink.isEmpty())
-        return QString();
-    return sink + QStringLiteral(".monitor");
+    return out.trimmed();
 }
 
-// PulseAudio/PipeWire 的 monitor source 会跟随 sink 的音量/静音：桌面音量
-// 拉到 0 或被静音时，回环信号也会一起变没声。这里单独把 monitor source
-// 取消静音并恢复到 100%——只影响"采集"这一路，不会改变扬声器实际音量。
-// 用 pactl 而非 libpulse：与 parec 一样保持零编译期依赖。
-void applyMonitorGain(const QString& pactl,
-                      const QString& program,
-                      const QStringList& prefix,
-                      const QProcessEnvironment& env,
-                      const QString& monitor)
+struct SinkState {
+    bool valid = false;
+    bool muted = false;
+    int volume = -1; // front-left 的原始音量值（0..65536）
+    QList<int> volumes; // 各声道原始音量；单声道/无法解析时为空
+};
+
+QList<int> parseRawVolumes(const QString& output)
 {
-    if (pactl.isEmpty() || monitor.isEmpty()
-        || monitor == QStringLiteral("@DEFAULT_MONITOR@"))
+    QList<int> values;
+    QRegularExpression re(QStringLiteral("(\\d+)\\s*/\\s*\\d+%"));
+    QRegularExpressionMatchIterator it = re.globalMatch(output);
+    while (it.hasNext())
+        values << it.next().captured(1).toInt();
+    return values;
+}
+
+QStringList volumesToStrings(const QList<int>& values)
+{
+    QStringList strings;
+    for (int v : values)
+        strings << QString::number(v);
+    return strings;
+}
+
+SinkState querySinkState(const QString& program,
+                         const QStringList& prefix,
+                         const QProcessEnvironment& env,
+                         const QString& pactl,
+                         const QString& sink)
+{
+    SinkState s;
+    if (pactl.isEmpty() || sink.isEmpty())
+        return s;
+
+    bool ok = false;
+    const QString volOut = pactlExec(program, prefix, env, pactl,
+                                     { QStringLiteral("get-sink-volume"), sink }, &ok);
+    if (ok) {
+        s.volumes = parseRawVolumes(volOut);
+        if (s.volumes.isEmpty()) {
+            const QRegularExpression re(QStringLiteral("front-left:\\s*(\\d+)"));
+            const QRegularExpressionMatch m = re.match(volOut);
+            if (m.hasMatch())
+                s.volume = m.captured(1).toInt();
+        } else {
+            s.volume = s.volumes.first();
+        }
+    }
+
+    const QString muteOut = pactlExec(program, prefix, env, pactl,
+                                      { QStringLiteral("get-sink-mute"), sink }, &ok);
+    if (ok)
+        s.muted = muteOut.contains(QStringLiteral("Mute: yes"));
+
+    s.valid = (s.volume >= 0);
+    return s;
+}
+
+// 采集期间让默认 sink 保持"可被 monitor 采样"：PulseAudio 对静音/0 音量
+// 的 sink 会把 monitor 一并静音，所以临时改成 1%（最小非零音量，听不到）
+// 并取消静音。原值记录在 ov 里，停止采集时恢复；用户采集期间主动改过音量/静音
+// 的话以用户为准，不再覆盖。
+struct SinkOverride {
+    bool active = false;
+    bool originalMuted = false;
+    int originalVolume = -1;
+    int forcedVolume = -1;
+    QList<int> originalVolumes; // 各声道原始音量；可用时优先按声道恢复
+    QList<int> forcedVolumes;   // 我们临时改为 1% 后各声道读到的值
+};
+
+void boostSinkIfSilent(const QString& program,
+                       const QStringList& prefix,
+                       const QProcessEnvironment& env,
+                       const QString& pactl,
+                       const QString& sink,
+                       SinkOverride& ov)
+{
+    if (pactl.isEmpty() || sink.isEmpty())
         return;
 
-    const QList<QStringList> commands {
-        { QStringLiteral("set-source-mute"), monitor, QStringLiteral("0") },
-        { QStringLiteral("set-source-volume"), monitor, QStringLiteral("100%") },
-    };
-    for (const QStringList& cmd : commands) {
-        QStringList args = prefix;
-        args << pactl << cmd;
-        QProcess p;
-        p.setProcessEnvironment(env);
-        p.start(program, args);
-        if (!p.waitForStarted(500)) {
-            p.kill();
-            continue;
+    const SinkState st = querySinkState(program, prefix, env, pactl, sink);
+    bool anyVolume = st.volumes.isEmpty() ? st.volume > 0 : false;
+    for (int v : st.volumes) {
+        if (v > 0)
+            anyVolume = true;
+    }
+    if (!st.valid || (!st.muted && anyVolume))
+        return;
+
+    if (!ov.active) {
+        ov.active = true;
+        ov.originalMuted = st.muted;
+        ov.originalVolume = st.volume;
+        ov.originalVolumes = st.volumes;
+        qInfo() << "Audio: default sink" << sink
+                << (st.muted ? "is muted" : "volume is 0")
+                << "- temporarily lifting to 1% for capture";
+    }
+
+    // 先落音量再取消静音，避免取消静音瞬间按原音量出声。
+    pactlExec(program, prefix, env, pactl,
+              { QStringLiteral("set-sink-volume"), sink, QStringLiteral("1%") });
+    if (st.muted) {
+        pactlExec(program, prefix, env, pactl,
+                  { QStringLiteral("set-sink-mute"), sink, QStringLiteral("0") });
+    }
+
+    bool ok = false;
+    const QString volOut = pactlExec(program, prefix, env, pactl,
+                                     { QStringLiteral("get-sink-volume"), sink }, &ok);
+    if (ok) {
+        ov.forcedVolumes = parseRawVolumes(volOut);
+        if (ov.forcedVolumes.isEmpty()) {
+            const QRegularExpression re(QStringLiteral("front-left:\\s*(\\d+)"));
+            const QRegularExpressionMatch m = re.match(volOut);
+            if (m.hasMatch())
+                ov.forcedVolume = m.captured(1).toInt();
+        } else {
+            ov.forcedVolume = ov.forcedVolumes.first();
         }
-        if (!p.waitForFinished(500)) {
-            p.kill();
-            p.waitForFinished(200);
+    }
+}
+
+void restoreSink(const QString& program,
+                 const QStringList& prefix,
+                 const QProcessEnvironment& env,
+                 const QString& pactl,
+                 const QString& sink,
+                 const SinkOverride& ov)
+{
+    if (!ov.active || pactl.isEmpty() || sink.isEmpty())
+        return;
+
+    const SinkState now = querySinkState(program, prefix, env, pactl, sink);
+    QList<int> currentVolumes = now.volumes;
+    if (currentVolumes.isEmpty() && now.volume >= 0)
+        currentVolumes << now.volume;
+    // 用户在我们采集期间改过音量或静音：保留用户的选择，不覆盖。
+    if (now.valid && !ov.forcedVolumes.isEmpty()) {
+        if (now.muted || currentVolumes != ov.forcedVolumes)
+            return;
+    } else if (now.valid && ov.forcedVolume > 0
+               && (now.muted || now.volume != ov.forcedVolume)) {
+        return;
+    }
+
+    QStringList originalVolumeArgs;
+    if (!ov.originalVolumes.isEmpty())
+        originalVolumeArgs = volumesToStrings(ov.originalVolumes);
+    else if (ov.originalVolume >= 0)
+        originalVolumeArgs << QString::number(ov.originalVolume);
+    // PulseAudio 在部分声卡上，mute/unmute 切换时会保留切换前的硬件音量；
+    // 先恢复静音状态，再恢复每声道音量，确保两者都还原。
+    if (ov.originalMuted) {
+        pactlExec(program, prefix, env, pactl,
+                  { QStringLiteral("set-sink-mute"), sink, QStringLiteral("1") });
+    }
+    if (!originalVolumeArgs.isEmpty()) {
+        QStringList args { QStringLiteral("set-sink-volume"), sink };
+        args += originalVolumeArgs;
+        pactlExec(program, prefix, env, pactl, args);
+    }
+    qInfo() << "Audio: default sink restored";
+}
+
+// monitor source 自身的音量会缩放采样，统一拉到 100% 并取消静音；
+// sink 音量只在为 0/静音时临时提升。原值记录在下面，停止采集时恢复。
+struct SourceOverride {
+    bool active = false;
+    bool originalMuted = false;
+    int originalVolume = -1;
+    QList<int> originalVolumes; // 各声道原始音量；可用时优先按声道恢复
+};
+
+SourceOverride normalizeMonitor(const QString& program,
+                                const QStringList& prefix,
+                                const QProcessEnvironment& env,
+                                const QString& pactl,
+                                const QString& monitor)
+{
+    SourceOverride ov;
+    if (pactl.isEmpty() || monitor.isEmpty()
+        || monitor == QStringLiteral("@DEFAULT_MONITOR@")) {
+        return ov;
+    }
+
+    bool ok = false;
+    const QString volOut = pactlExec(program, prefix, env, pactl,
+                                     { QStringLiteral("get-source-volume"), monitor }, &ok);
+    if (ok) {
+        ov.active = true;
+        ov.originalVolumes = parseRawVolumes(volOut);
+        if (ov.originalVolumes.isEmpty()) {
+            const QRegularExpression re(QStringLiteral("front-left:\\s*(\\d+)"));
+            const QRegularExpressionMatch m = re.match(volOut);
+            if (m.hasMatch())
+                ov.originalVolume = m.captured(1).toInt();
+        } else {
+            ov.originalVolume = ov.originalVolumes.first();
         }
+    }
+    const QString muteOut = pactlExec(program, prefix, env, pactl,
+                                      { QStringLiteral("get-source-mute"), monitor }, &ok);
+    if (ok)
+        ov.originalMuted = muteOut.contains(QStringLiteral("Mute: yes"));
+
+    pactlExec(program, prefix, env, pactl,
+              { QStringLiteral("set-source-mute"), monitor, QStringLiteral("0") });
+    pactlExec(program, prefix, env, pactl,
+              { QStringLiteral("set-source-volume"), monitor, QStringLiteral("100%") });
+    return ov;
+}
+
+void restoreMonitor(const QString& program,
+                    const QStringList& prefix,
+                    const QProcessEnvironment& env,
+                    const QString& pactl,
+                    const QString& monitor,
+                    const SourceOverride& ov)
+{
+    if (!ov.active)
+        return;
+    QStringList originalVolumeArgs;
+    if (!ov.originalVolumes.isEmpty())
+        originalVolumeArgs = volumesToStrings(ov.originalVolumes);
+    else if (ov.originalVolume >= 0)
+        originalVolumeArgs << QString::number(ov.originalVolume);
+    if (!originalVolumeArgs.isEmpty()) {
+        QStringList args { QStringLiteral("set-source-volume"), monitor };
+        args += originalVolumeArgs;
+        pactlExec(program, prefix, env, pactl, args);
+    }
+    if (ov.originalMuted) {
+        pactlExec(program, prefix, env, pactl,
+                  { QStringLiteral("set-source-mute"), monitor, QStringLiteral("1") });
     }
 }
 
@@ -198,23 +431,30 @@ void AudioCapturer::run()
             env.insert(QStringLiteral("PULSE_COOKIE"), cookie);
     }
 
-    QString monitor = queryDefaultMonitor(
+    const QString pactl = QStandardPaths::findExecutable(QStringLiteral("pactl"));
+    const QString sink = queryDefaultSink(
         program == parec ? QString() : program,
         program == parec ? QStringList() : prefix, env);
+    QString monitor = sink.isEmpty() ? QString()
+                                     : sink + QStringLiteral(".monitor");
     if (monitor.isEmpty())
         monitor = QStringLiteral("@DEFAULT_MONITOR@");
 
     // monitor 具体名字能拿到时才调整增益；@DEFAULT_MONITOR@ 是变量名，
     // pactl 不认。
-    const QString pactl = QStandardPaths::findExecutable(QStringLiteral("pactl"));
     const bool concreteMonitor =
         !monitor.isEmpty() && monitor != QStringLiteral("@DEFAULT_MONITOR@");
-    if (concreteMonitor)
-        applyMonitorGain(pactl, program, prefix, env, monitor);
+    SourceOverride srcOv;
+    SinkOverride sinkOv;
+    if (concreteMonitor) {
+        srcOv = normalizeMonitor(program, prefix, env, pactl, monitor);
+        boostSinkIfSilent(program, prefix, env, pactl, sink, sinkOv);
+    }
 
     QStringList args = prefix;
-    args << parec
-         << QStringLiteral("--format=s16le")
+    if (program != parec)
+        args << parec; // runuser 模式：runuser [prefix...] parec ...
+    args << QStringLiteral("--format=s16le")
          << QStringLiteral("--rate=%1").arg(kSampleRate)
          << QStringLiteral("--channels=%1").arg(kChannels)
          << QStringLiteral("--latency-msec=20")
@@ -227,6 +467,8 @@ void AudioCapturer::run()
     proc.start(program, args);
     if (!proc.waitForStarted(5000)) {
         running_.store(false);
+        restoreSink(program, prefix, env, pactl, sink, sinkOv);
+        restoreMonitor(program, prefix, env, pactl, monitor, srcOv);
         emit failed(QStringLiteral("启动音频采集失败：%1").arg(proc.errorString()));
         return;
     }
@@ -240,10 +482,11 @@ void AudioCapturer::run()
     QElapsedTimer gainTimer;
     gainTimer.start();
     while (running_.load()) {
-        // sink 的音量/静音变化会再次传播到 monitor source，周期性重新拉回
-        // 100% / 取消静音，保证采集期间被控端音量归零也能听到。
+        // sink 的音量/静音变化会再次传播到 monitor source，周期性复查：
+        // monitor source 拉回 100% / 取消静音；sink 若被静音/归零也重新拉起。
         if (concreteMonitor && gainTimer.elapsed() > 5000) {
-            applyMonitorGain(pactl, program, prefix, env, monitor);
+            normalizeMonitor(program, prefix, env, pactl, monitor);
+            boostSinkIfSilent(program, prefix, env, pactl, sink, sinkOv);
             gainTimer.restart();
         }
 
@@ -282,6 +525,8 @@ void AudioCapturer::run()
         proc.kill();
         proc.waitForFinished(500);
     }
+    restoreSink(program, prefix, env, pactl, sink, sinkOv);
+    restoreMonitor(program, prefix, env, pactl, monitor, srcOv);
     qInfo() << "Audio: PulseAudio/PipeWire capture stopped";
 }
 

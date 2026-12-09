@@ -51,7 +51,7 @@ QtRemoteDesktop is a self-hosted, open-source remote desktop solution. The **cli
 - **Screen capture**: multi-monitor enumeration & switching, resolution change from the browser, DXGI→GDI fallback (Windows), XDamage incremental (X11), PipeWire (Wayland).
 - **Privacy screen**: one switch turns the controlled display off (Windows / Linux X11) while the session keeps running; toggling it while already connected applies immediately. Wayland / macOS / Android have no reliable display-off mechanism and report that explicitly.
 - **Video pipelines**: Image (JPEG) / WebRTC (RTP, browser-native decode) / FFmpeg-MSE (H.264/HEVC via WebSocket).
-- **System audio in the browser**: WASAPI loopback (Windows), PulseAudio/PipeWire monitor (Linux, needs `pulseaudio-utils`), ScreenCaptureKit (macOS 13+), AudioPlaybackCapture (Android 10+, needs `RECORD_AUDIO`); opt-in per browser tab, played with Web Audio, and captured independently of the host's playback volume/mute (the Linux monitor gain is normalized for capture).
+- **System audio in the browser**: WASAPI loopback (Windows), PulseAudio/PipeWire monitor (Linux, needs `pulseaudio-utils`), ScreenCaptureKit (macOS 13+), AudioPlaybackCapture (Android 10+, needs `RECORD_AUDIO`); opt-in per browser tab, played with Web Audio, and captured independently of the host's playback volume/mute. On Linux, monitor gain is normalized; if the sink is muted or at volume 0, it is temporarily set to minimal inaudible nonzero volume and unmuted, then restored.
 - **Quality / FPS / Scale**: hot-switchable in *all* video modes (high/medium/low/verylow ↔ bitrate & JPEG quality; 60/30/15 fps; 100–25 % scale).
 - **Input**: mouse, keyboard, wheel, multi-button; Unicode char injection; Win/meta key passthrough; IME composition safe.
 - **Clipboard sync (two-way)**: text + image, with a smart arbitration engine that decides between "local clipboard" and "remote clipboard" using copy/cut/blur timestamps — **pasting works correctly even when the local clipboard already holds old content**.
@@ -337,7 +337,7 @@ Dependency self-check: `./src/linux_build_script/build_linux.sh --check-deps`
 - **Clipboard**: copy on either side, paste on the other — text and images both work. The arbitration engine automatically prefers "what the user just copied".
 - **Files**: use the file panel to browse/download/upload, or simply **drag & drop** between your computer and the remote desktop.
 - **System menu**: Lock / Unlock screen, Show Desktop, Task Manager, Logout, Reboot, Shutdown.
-- **System audio**: toolbar **Sound → On** plays the host's audio in this browser tab (user gesture required). Windows taps WASAPI loopback, Linux the PulseAudio/PipeWire monitor (`pulseaudio-utils`; monitor gain is restored so host volume 0/mute still transmits), macOS 13+ uses ScreenCaptureKit, Android 10+ needs screen sharing plus `RECORD_AUDIO`.
+- **System audio**: toolbar **Audio Enable → On** plays the host's audio in this browser tab (user gesture required); it defaults to off and no audio is transmitted while disabled. Windows taps WASAPI loopback, Linux the PulseAudio/PipeWire monitor (`pulseaudio-utils`; monitor source is normalized; sink volume 0/mute is temporarily lifted to minimal inaudible nonzero volume + unmuted; original sink/monitor volume + mute are restored on stop), macOS 13+ uses ScreenCaptureKit, Android 10+ needs screen sharing plus `RECORD_AUDIO`.
 - **Privacy screen**: the toolbar switch turns the host display off while the session keeps running; toggling it during a connection takes effect immediately. Windows / Linux X11 support it; Wayland / macOS / Android report that it is unsupported.
 - **Locked host?** The page shows a lock screen — type the host password, or click **Unlock** for the one-click desktop unlock.
 
@@ -437,7 +437,7 @@ QtRemoteDesktop 是一款可自托管的开源远程桌面软件：**控制端�
 - **屏幕捕获**：多显示器枚举与切换、浏览器端改分辨率、DXGI→GDI 回退（Windows）、XDamage 增量（X11）、PipeWire（Wayland）。
 - **隐私屏**：一个开关关闭被控端显示器（Windows / Linux X11），会话继续运行；已连接时打开立即生效。Wayland / macOS / Android 没有可靠的关屏机制，会明确提示不支持。
 - **视频通道**：图片（JPEG）/ WebRTC（RTP 原生解码）/ FFmpeg-MSE（H.264/HEVC over WS）。
-- **系统声音（网页播放）**：Windows WASAPI 回环、Linux PulseAudio/PipeWire monitor（需安装 `pulseaudio-utils`）、macOS 13+ ScreenCaptureKit、Android 10+ AudioPlaybackCapture（需 `RECORD_AUDIO` 权限）；默认关闭，开启后在浏览器用 Web Audio 播放，采集不受被控端音量/静音影响（Linux 会把采集用 monitor 音量单独归一）。
+- **系统声音（网页播放）**：Windows WASAPI 回环、Linux PulseAudio/PipeWire monitor（需安装 `pulseaudio-utils`）、macOS 13+ ScreenCaptureKit、Android 10+ AudioPlaybackCapture（需 `RECORD_AUDIO` 权限）；默认关闭，开启后在浏览器用 Web Audio 播放，采集不受被控端音量/静音影响。Linux 会把 monitor 音量单独拉满；若 sink 音量为 0/静音，会临时改为最小的、实际听不到的非零音量并取消静音，结束后恢复原状。
 - **画质 / 帧率 / 缩放**：所有视频模式下**即时生效**（高/中/低/极低 ↔ 码率与 JPEG 质量；60/30/15 帧；100–25% 缩放）。
 - **输入**：鼠标、键盘、滚轮、多键；Unicode 字符注入；Win/meta 键透传；输入法合成安全。
 - **剪贴板双向（文本+图片）**：内置仲裁引擎，基于 copy/cut/blur 时间戳判断用"本机剪贴板"还是"远端剪贴板"——**被粘贴机器剪贴板已有旧内容时也能正确粘贴**。
@@ -769,7 +769,7 @@ sudo dnf install -y gcc gcc-c++ make cmake pkgconfig \
 - **剪贴板**：任一端复制、另一端粘贴，文本与图片均支持；仲裁引擎自动优先"用户刚复制的内容"。
 - **文件**：文件面板浏览/下载/上传，或直接**双向拖拽**。
 - **系统菜单**：锁屏 / 解锁、显示桌面、任务管理器、注销、重启、关机。
-- **系统声音**：工具栏「声音」→「开启」，在本机浏览器标签页播放被控端声音（需要一次用户手势）。Windows 走 WASAPI 回环；Linux 走 PulseAudio/PipeWire 的 monitor（需 `pulseaudio-utils`；会临时把 monitor 自身恢复到 100% 并取消静音，所以被控端音量 0 / 静音也能听到，扬声器音量不变）；macOS 需 13+（ScreenCaptureKit）；Android 10+ 需先开始屏幕共享并授予 `RECORD_AUDIO`。
+- **系统声音**：工具栏「音频启用」→「开启」，在本机浏览器标签页播放被控端声音（需要一次用户手势）；默认关闭，关闭时不传输音频。Windows 走 WASAPI 回环；Linux 走 PulseAudio/PipeWire 的 monitor（需 `pulseaudio-utils`；会把 monitor 自身恢复到 100% 并取消静音；若 sink 音量 0 / 静音，会临时改为最小的、实际听不到的非零音量并取消静音；停止后恢复 sink / monitor 原音量与静音状态，所以被控端音量 0 / 静音也能听到）；macOS 需 13+（ScreenCaptureKit）；Android 10+ 需先开始屏幕共享并授予 `RECORD_AUDIO`。
 - **隐私屏**：工具栏开关关闭被控端显示器，会话继续运行；已连接时打开立即生效。Windows / Linux X11 支持；Wayland / macOS / Android 会明确提示不支持。
 - **被控端锁屏了？** 页面显示锁屏界面——输入被控端密码，或点「解锁屏幕」一键免密切回桌面。
 
