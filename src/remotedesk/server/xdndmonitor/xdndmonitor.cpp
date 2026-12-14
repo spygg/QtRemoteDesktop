@@ -1,4 +1,5 @@
 #include "xdndmonitor.h"
+#include "draggedfilesparser.h"
 #include <QDebug>
 #include <QElapsedTimer>
 #include <QTimer>
@@ -137,31 +138,7 @@ QStringList XdndMonitor::fetchDraggedFiles()
             int(nitems * (fmt / 8)));
         XFree(data);
 
-        // uri-list 行格式："file:///path\r\nfile:///path2\r\n"；纯文本则一行一个路径
-        const QList<QByteArray> lines = raw.split('\n');
-        for (QByteArray line : lines) {
-            while (line.endsWith('\r') || line.endsWith('\n') || line.endsWith(' '))
-                line.chop(1);
-            if (line.isEmpty())
-                continue;
-            if (line.startsWith("file://")) {
-                const QUrl u(QString::fromUtf8(line));
-                const QString local = u.toLocalFile();
-                if (!local.isEmpty()) {
-                    out << local;
-                    continue;
-                }
-                // toLocalFile 只接受空 host；带主机名的 URI 手工解码兜底
-                const QString s = QString::fromUtf8(line);
-                const int pathIdx = s.indexOf(QLatin1Char('/'), 7);
-                if (pathIdx > 0)
-                    out << QUrl::fromPercentEncoding(
-                        s.mid(pathIdx).toUtf8());
-            } else if (line.startsWith('/')) {
-                // 纯文本路径（UTF8_STRING/TEXT 回退路径）
-                out << QString::fromUtf8(line);
-            }
-        }
+        out = parseDraggedFiles(raw);
         if (!out.isEmpty())
             break; // uri-list 已拿到，无需回退到下一 target
     }
