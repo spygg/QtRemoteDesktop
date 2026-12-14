@@ -1,4 +1,5 @@
 #include "audiocapturer.h"
+#include "pcmframebuffer.h"
 
 #if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
 
@@ -479,6 +480,12 @@ void AudioCapturer::run()
     emit started(kSampleRate, kChannels);
 
     QByteArray stderrBuf;
+    PcmFrameBuffer pcmBuffer(kChannels * int(sizeof(qint16)));
+    const auto drainPcm = [&]() {
+        const QByteArray chunk = pcmBuffer.append(proc.readAllStandardOutput());
+        if (!chunk.isEmpty())
+            emit pcmReady(chunk, kSampleRate, kChannels);
+    };
     QElapsedTimer gainTimer;
     gainTimer.start();
     while (running_.load()) {
@@ -491,6 +498,7 @@ void AudioCapturer::run()
         }
 
         if (proc.state() == QProcess::NotRunning) {
+            drainPcm();
             stderrBuf += proc.readAllStandardError();
             // 用 exchange 判定是不是"用户主动关闭"：stop() 会先把 running_
             // 置 false 再 join，这里若已为 false 就安静收尾，不误报错误。
@@ -503,13 +511,8 @@ void AudioCapturer::run()
             break;
         }
 
-        if (proc.waitForReadyRead(20)) {
-            QByteArray chunk = proc.readAllStandardOutput();
-            if (chunk.size() & 1)
-                chunk.chop(1); // s16le：丢弃不完整的半个采样
-            if (!chunk.isEmpty())
-                emit pcmReady(chunk, kSampleRate, kChannels);
-        }
+        if (proc.waitForReadyRead(20))
+            drainPcm();
 
         // 持续排空 stderr，避免子进程写满管道后阻塞在 write() 上。
         const QByteArray errNow = proc.readAllStandardError();
